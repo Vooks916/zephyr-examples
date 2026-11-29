@@ -1,5 +1,10 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
 /*
- * SPDX-License-Identifier: Apache-2.0
+ * This sample application uses the Capacitive Touch peripheral
+ * on the Curiosity Nano Exploer. The 128 x 64 OLED displays 
+ * which buttons (SW1, SW2, SW3) are currently being pressed 
+ * with simultaneous button presses supported.
  */
 
 #include <zephyr/device.h>
