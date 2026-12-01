@@ -1,20 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-/* 
+/*
  * Curiosity Nano Explorer logo touch demo.
- * 
- * Uses the SAM D21 Peripheral Touch Controller (PTC) to detect touch on
- * the standalone capacitive touch button underneath the Microchip logo 
- * on the Curiosity Nano Explorer and displays the button state, 
- * current sensor reading, and baseline value on the 128 x 64 OLED display.
- * 
- * The open-source Adafruit PTC library is used to configure
- * the PTC and read capacitive touch measurements.
- * https://github.com/adafruit/Adafruit_FreeTouch
- * 
- * This demo only supports the SAM D21 Curiosity Nano.
- * It will not work on the SAM E51 Curiosity Nano
- * because it lacks open-source driver support.
+ *
+ * Detects touch on the standalone capacitive touch button underneath the
+ * Microchip logo on the Curiosity Nano Explorer and displays the button
+ * state, current sensor reading, and reference value on the 128 x 64 OLED
+ * display.
+ *
+ * The touch measurement is board-specific, see touch_backend.h:
+ * - SAM D21 Curiosity Nano: Adafruit FreeTouch PTC driver.
+ * - SAM E51 Curiosity Nano: Microchip QTouch library.
  */
 
 #include <errno.h>
@@ -26,63 +22,13 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/printk.h>
 
-#include <soc.h>
+#include "touch_backend.h"
 
-#include "freetouch/adafruit_ptc.h"
-
-#define TOUCH_PIN 2U // PA02
-#define TOUCH_Y_LINE 0U // PTC Y0
-#define TOUCH_SAMPLE_PERIOD_MS 50U
-#define TOUCH_CALIBRATION_SAMPLES 32U
-#define TOUCH_PRESS_DELTA 18
-#define TOUCH_RELEASE_DELTA 3
-#define TOUCH_CONVERSION_TIMEOUT_MS 20U
+#define SAMPLE_PERIOD_MS 20U
+/* Redraw period while the touch state is unchanged; a full redraw is slow. */
+#define DISPLAY_PERIOD_MS 100
 
 static const struct device *const display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
-
-static struct adafruit_ptc_config touch_config;
-
-static void touch_enable_clock(void)
-{
-	unsigned int key;
-	uint8_t channel = PTC_GCLK_ID;
-	uint32_t clock_config;
-	uint32_t previous_generator;
-
-	clock_config = ((uint32_t)channel << GCLK_CLKCTRL_ID_Pos) |
-		       (3U << GCLK_CLKCTRL_GEN_Pos);
-
-	key = irq_lock();
-	*((volatile uint8_t *)&GCLK->CLKCTRL.reg) = channel;
-	previous_generator = GCLK->CLKCTRL.bit.GEN;
-	GCLK->CLKCTRL.bit.GEN = 0U;
-	GCLK->CLKCTRL.reg &= ~GCLK_CLKCTRL_CLKEN;
-	while ((GCLK->CLKCTRL.reg & GCLK_CLKCTRL_CLKEN) != 0U) {
-	}
-	GCLK->CLKCTRL.bit.GEN = previous_generator;
-	GCLK->CLKCTRL.reg = clock_config;
-	*((volatile uint8_t *)&GCLK->CLKCTRL.reg) = channel;
-	GCLK->CLKCTRL.reg |= GCLK_CLKCTRL_CLKEN;
-	irq_unlock(key);
-
-	PM->APBCMASK.reg |= PM_APBCMASK_PTC;
-}
-
-static int touch_measure(uint16_t *value)
-{
-	int64_t deadline;
-
-	adafruit_ptc_start_conversion(PTC, &touch_config);
-	deadline = k_uptime_get() + TOUCH_CONVERSION_TIMEOUT_MS;
-	while (!adafruit_ptc_is_conversion_finished(PTC)) {
-		if (k_uptime_get() >= deadline) {
-			return -ETIMEDOUT;
-		}
-	}
-
-	*value = adafruit_ptc_get_conversion_result(PTC) / 4U;
-	return 0;
-}
 
 static int show_message(const char *message)
 {
@@ -106,7 +52,7 @@ static int show_message(const char *message)
 	return cfb_framebuffer_finalize(display_dev);
 }
 
-static int show_touch(uint16_t raw, uint16_t baseline, bool touched)
+static int show_touch(const struct touch_reading *reading)
 {
 	char raw_line[24];
 	char baseline_line[24];
@@ -117,15 +63,15 @@ static int show_touch(uint16_t raw, uint16_t baseline, bool touched)
 		return ret;
 	}
 
-	snprintk(raw_line, sizeof(raw_line), "RAW: %u", raw);
-	snprintk(baseline_line, sizeof(baseline_line), "BASE: %u", baseline);
+	snprintk(raw_line, sizeof(raw_line), "RAW: %u", reading->signal);
+	snprintk(baseline_line, sizeof(baseline_line), "BASE: %u", reading->reference);
 
 	ret = cfb_print(display_dev, "LOGO TOUCH", 0, 0);
 	if (ret < 0) {
 		return ret;
 	}
 
-	ret = cfb_print(display_dev, touched ? "TOUCHED" : "RELEASED", 0, 16);
+	ret = cfb_print(display_dev, reading->touched ? "TOUCHED" : "RELEASED", 0, 16);
 	if (ret < 0) {
 		return ret;
 	}
@@ -143,12 +89,22 @@ static int show_touch(uint16_t raw, uint16_t baseline, bool touched)
 	return cfb_framebuffer_finalize(display_dev);
 }
 
+static void report_touch_error(int err)
+{
+	if (err == -ETIMEDOUT) {
+		(void)show_message("PTC TIMEOUT");
+		printk("Touch measurement timed out\n");
+	} else {
+		(void)show_message("TOUCH ERROR");
+		printk("Touch error %d\n", err);
+	}
+}
+
 int main(void)
 {
-	uint32_t total = 0U;
-	uint16_t baseline;
-	uint16_t raw;
-	bool touched = false;
+	struct touch_reading reading;
+	bool shown_touched = false;
+	int64_t next_redraw = 0;
 	int ret;
 
 	if (!device_is_ready(display_dev)) {
@@ -189,50 +145,29 @@ int main(void)
 		return 0;
 	}
 
-	adafruit_ptc_get_config_default(&touch_config);
-	touch_config.pin = TOUCH_PIN;
-	touch_config.yline = TOUCH_Y_LINE;
-	touch_enable_clock();
-	adafruit_ptc_init(PTC, &touch_config);
-
-	for (uint8_t sample = 0U; sample < TOUCH_CALIBRATION_SAMPLES; sample++) {
-		ret = touch_measure(&raw);
-		if (ret < 0) {
-			show_message("PTC TIMEOUT");
-			printk("PTC conversion timed out\n");
-			return 0;
-		}
-		total += raw;
-		k_msleep(TOUCH_SAMPLE_PERIOD_MS);
+	ret = touch_backend_init();
+	if (ret < 0) {
+		report_touch_error(ret);
+		return 0;
 	}
-	baseline = total / TOUCH_CALIBRATION_SAMPLES;
 
 	while (true) {
-		int32_t delta;
-
-		ret = touch_measure(&raw);
+		ret = touch_backend_read(&reading);
 		if (ret < 0) {
-			show_message("PTC TIMEOUT");
-			printk("PTC conversion timed out\n");
-			return 0;
-		}
-		delta = (int32_t)raw - baseline;
-		if (!touched && (delta >= TOUCH_PRESS_DELTA)) {
-			touched = true;
-		} else if (touched && (delta <= TOUCH_RELEASE_DELTA)) {
-			touched = false;
-		}
-
-		if (!touched) {
-			baseline = (uint16_t)(((uint32_t)baseline * 31U + raw) / 32U);
-		}
-
-		ret = show_touch(raw, baseline, touched);
-		if (ret < 0) {
-			printk("Display update failed\n");
+			report_touch_error(ret);
 			return 0;
 		}
 
-		k_msleep(TOUCH_SAMPLE_PERIOD_MS);
+		if ((reading.touched != shown_touched) || (k_uptime_get() >= next_redraw)) {
+			ret = show_touch(&reading);
+			if (ret < 0) {
+				printk("Display update failed\n");
+				return 0;
+			}
+			shown_touched = reading.touched;
+			next_redraw = k_uptime_get() + DISPLAY_PERIOD_MS;
+		}
+
+		k_msleep(SAMPLE_PERIOD_MS);
 	}
 }

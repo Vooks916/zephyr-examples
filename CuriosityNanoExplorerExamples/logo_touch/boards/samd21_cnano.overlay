@@ -8,6 +8,11 @@
 	};
 };
 
+/* PA02 is the PTC Y0 touch line; keep the DAC from claiming it. */
+&dac0 {
+	status = "disabled";
+};
+
 &sercom4 {
 	ssd1306: ssd1306@3d {
 		compatible = "solomon,ssd1306b";
