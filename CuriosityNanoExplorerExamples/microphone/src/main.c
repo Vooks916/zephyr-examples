@@ -1,5 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
+/* This sample application reads the analog input from the
+ * mic circuit peripheral on the Curiosity Nano Explorer. 
+ * The sound level is measured and displayed on the 
+ * 128 x 64 OLED as a peak-to-peak (PK-PK) value along with
+ * a volume bar visualizer.
+ */
+
 #include <stdio.h>
 #include <stdint.h>
 
