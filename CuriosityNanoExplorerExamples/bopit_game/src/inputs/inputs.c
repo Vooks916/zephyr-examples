@@ -51,6 +51,13 @@ void inputs_arm_all(void)
 	}
 }
 
+void inputs_arm_one(enum bopit_input_id id)
+{
+	if (available & BIT(id)) {
+		registry[id]->arm();
+	}
+}
+
 void inputs_poll_all(enum input_state states[INPUT_COUNT])
 {
 	for (int i = 0; i < INPUT_COUNT; i++) {

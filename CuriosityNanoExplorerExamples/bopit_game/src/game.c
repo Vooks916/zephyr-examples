@@ -3,8 +3,8 @@
  * Bop It! state machine (single thread, polled every POLL_PERIOD_MS), now
  * driven by the audio sequencer (src/audio.c):
  *
- *   START --any input--> new game: drums1 plays, then the voice slot
- *   announces the target and drums2 fills the following slots forever
+ *   START --any input--> new game: drums1 plays, the voice slot announces
+ *   the target ONCE, then drums2 fills the remaining slots forever
  *
  *   ROUND --target COMPLETE--> success clip, then the next round (drums1)
  *         |--wrong input / deadline--> ending.h + start.h prompt
@@ -14,6 +14,11 @@
  * first has to finish the success jingle of the previous round (or the
  * start prompt). Until the anchor fires, the round is not timed and input
  * activity is ignored; the instruction has not been announced yet.
+ *
+ * The instruction goes on the OLED exactly when its voice clip starts
+ * (AUDIO_DRUMS1_MS after the anchor), so the screen and the audio announce
+ * it together. A Say It! round does not listen until the voice clip is
+ * over: the mic must not hear the announcement itself.
  */
 #include <zephyr/kernel.h>
 #include <zephyr/random/random.h>
@@ -35,6 +40,8 @@ static int64_t round_start, round_deadline, armed_at, next_redraw;
 static bool waiting_anchor;
 static uint32_t anchor_gen;
 static uint32_t rng_mix;
+static bool instruction_shown; /* OLED instruction drawn (at the voice)? */
+static bool say_listening;     /* Say it!: mic listens only after the voice */
 
 /* Voice/drums2 slots after drums1 shrink as the score grows. */
 static uint32_t round_slots(void)
@@ -98,16 +105,20 @@ static void start_round(void)
 {
 	target = pick_target();
 	prev_target = target;
-	/* Latch the voice clip for the next voice slot, remember the anchor
-	 * generation BEFORE restarting the playlist (the sequencer may publish
-	 * the next drums1 anchor immediately), then (re)start it at drums1 -
-	 * the sequencer first lets a success jingle finish. */
-	audio_set_instruction(target);
-	anchor_gen = audio_anchor_generation();
-	audio_game_begin();
+	/* (Re)start the playlist at drums1 with this instruction's voice
+	 * clip. audio_game_begin() hands back THIS round's generation; the
+	 * sequencer publishes it as the anchor when this round's drums1
+	 * actually starts (it first lets a success jingle finish), so there
+	 * is no stale-anchor race: an earlier round's anchor carries a
+	 * smaller generation and is never mistaken for ours. */
+	anchor_gen = audio_game_begin(target);
 	waiting_anchor = true;
 	next_redraw = 0;
-	ui_show_instruction(inputs_get(target)->verb, score, 1000U);
+	instruction_shown = false;
+	/* Not drawn here: the OLED shows the instruction exactly when its
+	 * voice clip starts, AUDIO_DRUMS1_MS after this round's drums1
+	 * (see game_step). Until then the screen keeps the previous round
+	 * (whose success jingle is playing) or the start screen. */
 	printk("Round %u: %s IT! (%u ms)\n", score + 1,
 	       inputs_get(target)->verb, round_time_ms());
 }
@@ -118,6 +129,9 @@ static void anchor_round(void)
 	round_start = audio_anchor_time();
 	round_deadline = round_start + round_time_ms();
 	waiting_anchor = false;
+	/* Say it! stays deaf until its voice clip is over (game_step);
+	 * every other input listens from the anchor on. */
+	say_listening = (target != INPUT_SAY);
 	arm();
 	next_redraw = 0;
 }
@@ -174,13 +188,25 @@ void game_step(void)
 		const struct bopit_input *t = inputs_get(target);
 
 		if (waiting_anchor) {
-			/* Waiting for this round's drums1 to start. */
-			if (audio_anchor_generation() != anchor_gen) {
+			/* Waiting for THIS round's drums1 to start: the
+			 * anchor generation must have reached the one
+			 * audio_game_begin() gave us. */
+			if (audio_anchor_generation() >= anchor_gen) {
 				anchor_round();
 			}
 			break;
 		}
-		if (st[target] == INPUT_COMPLETE) {
+		if (!say_listening &&
+		    now >= round_start + AUDIO_DRUMS1_MS + AUDIO_SLOT_MS) {
+			/* The voice clip just finished: capture a fresh
+			 * ambient baseline and start listening. Whatever
+			 * the mic picked up against the old baseline (the
+			 * announcement itself) is discarded with it. */
+			say_listening = true;
+			inputs_arm_one(INPUT_SAY);
+			st[INPUT_SAY] = INPUT_IDLE;
+		}
+		if (st[target] == INPUT_COMPLETE && say_listening) {
 			score++;
 			audio_play_success(target);
 			ring_rainbow_flash();
@@ -198,9 +224,19 @@ void game_step(void)
 			game_over("Too slow!");
 			break;
 		}
-		if (now >= next_redraw) {
+		if (!instruction_shown && now < round_start + AUDIO_DRUMS1_MS) {
+			break; /* drums1 still playing: OLED keeps the old screen */
+		}
+		if (!instruction_shown || now >= next_redraw) {
+			/* First draw lands exactly on the voice clip start
+			 * (AUDIO_DRUMS1_MS after the anchor), so the OLED and
+			 * the audio announce together; afterwards the screen
+			 * and the ring refresh every OLED_BAR_REFRESH_MS. The
+			 * bar shows the true remaining fraction of the round
+			 * (the deadline still includes drums1). */
 			uint32_t left = permille_left(now);
 
+			instruction_shown = true;
 			ui_show_instruction(t->verb, score, left);
 			ring_countdown(left);
 			next_redraw = now + OLED_BAR_REFRESH_MS;

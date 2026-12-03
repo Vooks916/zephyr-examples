@@ -2,177 +2,191 @@
 /*
  * Audio sequencer for the Bop It! game - see audio.h for the API contract.
  *
- * Playback path (Explorer user guide 7.2): the 8 kHz samples are expanded
- * from 8-bit unsigned PCM to the MCP4821's 12-bit range ((sample << shift)
- * centres the waveform at mid-scale) and written at 8000 samples/s through
- * the speaker example's MCP4821 DAC driver (src/dac_mcp4821.c).
+ * Output path - the board's "buzzer" (Explorer user guide 7.2): the
+ * on-board MCP4821 SPI DAC feeds the PAM8302A Class-D amplifier, which
+ * drives the 8 ohm miniature speaker. That is the same hardware the
+ * `speaker` example drives, so no wiring is needed; SPEAKER ENABLE (IO 12)
+ * is driven here through the speaker-enable alias. Decoded samples go out at
+ * 8 kHz through src/dac_mcp4821.c, mid-scale = silence.
+ *
+ * Clips: everything in audio/ is 4-bit IMA-ADPCM, 8000 Hz mono, generated
+ * by tools/adpcm_encode.py (~64 KiB for all 20 clips, so the whole set
+ * fits next to the game even in the SAMD21's 128 KiB flash). The stream is
+ * decoded block by block while it is played - decode cost is a table
+ * lookup plus a few ALU ops per sample, far below the 125 us sample
+ * budget. The preemption check below runs at SAMPLE granularity, so a
+ * success/failure jingle cuts the drums within about a millisecond, never
+ * at a block boundary.
  *
  * Pacing: the system tick is used as a fractional accumulator, so the
  * average rate is exactly 8 kHz whatever CONFIG_SYS_CLOCK_TICKS_PER_SEC is
  * (prj.conf sets 32768, whose 30.5 us tick keeps the per-sample jitter to
- * one tick). This replaces the k_busy_wait() pacing of the speaker example,
- * which played slightly flat.
+ * one tick). This replaces the k_busy_wait() pacing of the speaker
+ * example, which played slightly flat.
  *
- * Structure: the thread owns a tiny command queue. Commands that arrive
- * while a clip is playing set a preemption flag that the per-sample loop
- * checks, so success/failure clips cut into drums1/drums2 within one
- * sample (125 us). The game playlist (drums1, then alternating voice and
- * drums2 slots) runs until a one-shot preempts it; audio_game_begin()
- * restarts it from drums1. The timeline runs even if the DAC is missing
- * (build for a board without the speaker nodes), so game timing is
- * identical with or without sound.
+ * Sequence: the thread owns a tiny command queue and the game playlist:
+ *
+ *   drums1 (round anchor) -> the instruction's voice clip ONCE
+ *   -> alternating drums1/drums2 fills -> ... until the player
+ *   succeeds or fails. Success/failure one-shots PREEMPT whatever is
+ *   playing.
+ *
+ * Preemption uses a monotonic generation counter that is never cleared:
+ * a submit bumps the counter, then enqueues; play_clip() snapshots the
+ * counter and aborts when it changes, then the sequencer blocks until the
+ * preempting command shows up in the queue. The previous scheme used a
+ * clearable flag set before the put and cleared right after the queue
+ * drain - if the command landed after the clear, the interrupt was lost
+ * until the clip finished (interrupts "not interrupting", commands
+ * dropped). With the counter there is no window in which a request can be
+ * missed.
+ *
+ * The timeline runs even if the DAC is missing (build for a board without
+ * the speaker nodes), so game timing is identical with or without sound.
  */
-
-#include <errno.h>
-
-#include <zephyr/kernel.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/dac.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
+
+#include <stdint.h>
 
 #include "audio.h"
 
 LOG_MODULE_REGISTER(bopit_audio, CONFIG_LOG_DEFAULT_LEVEL);
 
 /*
- * Clip set. All 16 clips total 108028 samples = 105.5 KiB of rodata, which
- * fits the SAME51 Curiosity Nano but overflows the SAMD21 Curiosity Nano's
- * 128 KiB flash ("region FLASH overflowed by 34704 bytes" with the full
- * set). On boards not known to have flash to spare the slim set is used:
- * ending.h and the Say it!/Warm it! voice+success pairs are compiled out
- * (41.3 KiB freed) and the existing fallbacks kick in - game over goes
- * straight to the start.h prompt, and Say it!/Warm it! announce and
- * celebrate with drums2 fills exactly like Twist it!/Twirl it!, which have
- * no clips at all. Say it! and Warm it! were chosen because their sensors
- * (microphone, temperature) are the slowest to react, which hurts most as
- * the round windows shrink. Override with -DBOPIT_ALL_CLIPS=1 (only on a
- * board with flash to spare).
+ * The complete clip set. Every clip is 4-bit IMA-ADPCM, 8 kHz mono, with
+ * the same sample count as the original PCM (so the round timing is
+ * unchanged); see tools/adpcm_encode.py and the README "Audio format"
+ * section. All 20 clips total ~64 KiB and fit on every supported board -
+ * including the SAMD21's 128 KiB - so nothing is compiled out anymore.
  */
-#if !defined(BOPIT_ALL_CLIPS)
-#if defined(CONFIG_BOARD_SAME51_CNANO)
-#define BOPIT_ALL_CLIPS 1
-#else
-#define BOPIT_ALL_CLIPS 0
-#endif
-#endif
-
 #include "bopitsuccess.h"
 #include "bopitvoice.h"
 #include "coveritsuccess.h"
 #include "coveritvoice.h"
 #include "drums1.h"
 #include "drums2.h"
-#if BOPIT_ALL_CLIPS
 #include "ending.h"
-#endif
 #include "moveitsuccess.h"
 #include "moveitvoice.h"
-#if BOPIT_ALL_CLIPS
 #include "sayitsuccess.h"
 #include "sayitvoice.h"
-#endif
 #include "start.h"
 #include "touchitsuccess.h"
 #include "touchitvoice.h"
-#if BOPIT_ALL_CLIPS
+#include "twirlitsuccess.h"
+#include "twirlitvoice.h"
+#include "twistitsuccess.h"
+#include "twistitvoice.h"
 #include "warmitsuccess.h"
 #include "warmitvoice.h"
-#endif
 
 #define AUDIO_SAMPLE_RATE 8000U
 
-/* 4 = full 12-bit scale (2.048 V p-p with gain-1x). Use 3 (-6 dB) or lower
- * if the little speaker distorts. */
+/* ADPCM block layout (tools/adpcm_encode.py): 4-byte header, then 256
+ * payload bytes (the last block: only the remainder), 2 samples per byte,
+ * low nibble first. */
+#define ADPCM_BLOCK_BYTES 256U
+
+/*
+ * Output scaling. A decoded sample is signed 16-bit; the MCP4821 runs at
+ * 12 bits (2048 = silence with gain-1x). AUDIO_VOLUME_SHIFT bits are
+ * shifted off the bottom: 4 = full scale, 5 = -6 dB, ... lower it if the
+ * little speaker distorts.
+ */
 #define AUDIO_VOLUME_SHIFT 4U
-#define AUDIO_MIDSCALE (128U << AUDIO_VOLUME_SHIFT)
+#define AUDIO_SILENCE 2048U
+#define AUDIO_FULL_SCALE 4095U
 
 struct audio_clip {
-	const uint8_t *data;
-	uint32_t len;
+	const uint8_t *data;   /* ADPCM stream */
+	uint32_t len;          /* stream bytes */
+	uint32_t samples;      /* decoded samples - exact clip length */
 };
 
-#define CLIP(name) { name##_data, (uint32_t)name##_len }
+#define CLIP(name)                                                                                 \
+	{                                                                                          \
+		name##_data, (uint32_t)name##_len, (uint32_t)name##_samples                        \
+	}
 
 static const struct audio_clip clip_drums1 = CLIP(drums1);
 static const struct audio_clip clip_drums2 = CLIP(drums2);
 static const struct audio_clip clip_start = CLIP(start);
-#if BOPIT_ALL_CLIPS
 static const struct audio_clip clip_ending = CLIP(ending);
-#define CLIP_ENDING (&clip_ending)
-#else
-#define CLIP_ENDING NULL /* ending.h compiled out: OVER = prompt only */
-#endif
 
-/* TWIST and TWIRL have no voice/success clips in audio/; their voice slot
- * is filled with drums2 and their success is a drums2 fill. On the slim
- * clip set (BOPIT_ALL_CLIPS == 0, see top of file) WARM and SAY join them. */
+/* Every instruction has its own voice and success clip (8000 Hz IMA-ADPCM
+ * headers in audio/); NULL is still valid and falls back to a drums2 fill. */
 static const struct audio_clip *const voice_clips[INPUT_COUNT] = {
 	[INPUT_COVER] = &(const struct audio_clip)CLIP(coveritvoice),
 	[INPUT_TOUCH] = &(const struct audio_clip)CLIP(touchitvoice),
-	[INPUT_TWIRL] = NULL,
-	[INPUT_TWIST] = NULL,
+	[INPUT_TWIRL] = &(const struct audio_clip)CLIP(twirlitvoice),
+	[INPUT_TWIST] = &(const struct audio_clip)CLIP(twistitvoice),
 	[INPUT_MOVE] = &(const struct audio_clip)CLIP(moveitvoice),
-#if BOPIT_ALL_CLIPS
 	[INPUT_WARM] = &(const struct audio_clip)CLIP(warmitvoice),
 	[INPUT_SAY] = &(const struct audio_clip)CLIP(sayitvoice),
-#else
-	[INPUT_WARM] = NULL, /* warmitvoice.h compiled out: drums2 fill */
-	[INPUT_SAY] = NULL,  /* sayitvoice.h compiled out: drums2 fill */
-#endif
 	[INPUT_BOP] = &(const struct audio_clip)CLIP(bopitvoice),
 };
 
 static const struct audio_clip *const success_clips[INPUT_COUNT] = {
 	[INPUT_COVER] = &(const struct audio_clip)CLIP(coveritsuccess),
 	[INPUT_TOUCH] = &(const struct audio_clip)CLIP(touchitsuccess),
-	[INPUT_TWIRL] = NULL,
-	[INPUT_TWIST] = NULL,
+	[INPUT_TWIRL] = &(const struct audio_clip)CLIP(twirlitsuccess),
+	[INPUT_TWIST] = &(const struct audio_clip)CLIP(twistitsuccess),
 	[INPUT_MOVE] = &(const struct audio_clip)CLIP(moveitsuccess),
-#if BOPIT_ALL_CLIPS
 	[INPUT_WARM] = &(const struct audio_clip)CLIP(warmitsuccess),
 	[INPUT_SAY] = &(const struct audio_clip)CLIP(sayitsuccess),
-#else
-	[INPUT_WARM] = NULL, /* warmitsuccess.h compiled out: drums2 fill */
-	[INPUT_SAY] = NULL,  /* sayitsuccess.h compiled out: drums2 fill */
-#endif
 	[INPUT_BOP] = &(const struct audio_clip)CLIP(bopitsuccess),
 };
 
 enum audio_op {
 	AUDIO_OP_START,   /* idle prompt: play start.h once */
 	AUDIO_OP_BEGIN,   /* (re)start the game playlist at drums1 */
-	AUDIO_OP_INSTR,   /* voice clip for the next voice slot */
 	AUDIO_OP_SUCCESS, /* play an instruction's success clip, then hold */
 	AUDIO_OP_OVER,    /* ending.h + start.h, leave game mode */
 };
 
 struct audio_cmd {
 	uint8_t op;
-	uint8_t arg; /* enum bopit_input_id for INSTR/SUCCESS */
+	uint8_t arg;   /* enum bopit_input_id for AUDIO_OP_SUCCESS/BEGIN */
+	uint32_t gen;  /* round generation assigned by audio_game_begin() */
 };
 
 #define AUDIO_CMDQ_LEN 8
 K_MSGQ_DEFINE(audio_cmdq, sizeof(struct audio_cmd), AUDIO_CMDQ_LEN, 4);
 
-static atomic_t preempt_flag; /* checked by the per-sample playback loop */
+/* Monotonic preemption counter - bumped, never cleared (see file header). */
+static atomic_t preempt_gen;
+/* The round generation whose drums1 anchor is published (0 = none yet). */
+static atomic_t anchor_gen;
 
 static enum { MODE_IDLE, MODE_GAME } mode;
-static bool holding;         /* success jingle done; wait for BEGIN */
+static bool holding;         /* success jingle done; wait for the next BEGIN */
 static bool pending_restart; /* BEGIN received; restart from drums1 */
+static uint32_t pending_gen; /* the anchor generation for that restart */
 static uint8_t instruction = INPUT_BOP;
-static uint8_t pos;          /* playlist position: 0 = drums1 */
+static uint8_t pos;          /* 0 = drums1, 1 = voice, 2+ = drum fills */
+static bool fill_is_drums1;  /* next fill slot: drums1 (true) or drums2 */
+static atomic_t round_seq;   /* one generation per audio_game_begin() */
 
-/* One-shots play immediately and preempt the playlist. */
+/*
+ * One-shots play immediately and preempt the playlist. Skippable one-shots
+ * (the start prompt, the ending jingle) are dropped when a new round
+ * begins; a success jingle is not - it must finish before the next
+ * round's drums1 (its payoff, and the next round's timing anchor).
+ */
 #define ONESHOT_MAX 2
 static const struct audio_clip *oneshot[ONESHOT_MAX];
-static uint8_t oneshot_n;
+static bool oneshot_skippable[ONESHOT_MAX];
+static volatile uint8_t oneshot_n; /* written by the audio thread; read by
+				    * audio_game_begin() (benign, see there) */
 
-static atomic_t anchor_gen;
 static volatile int64_t anchor_time;
-
 static bool ready;
 
 #define AUDIO_THREAD_STACK_SIZE 2048
@@ -194,7 +208,25 @@ static const struct gpio_dt_spec spk_en =
 #define HAS_SPK_EN 0
 #endif
 
-/* ---- sample pacing -------------------------------------------------- */
+/* ---- buzzer output --------------------------------------------------- */
+
+static void output_write(uint32_t value12)
+{
+#if HAS_DAC
+	/* Write errors are ignored: the timeline must keep running even if
+	 * the DAC flakes, or the game would lose sync with the music. */
+	(void)dac_write_value(dac_dev, 0U, value12);
+#else
+	ARG_UNUSED(value12);
+#endif
+}
+
+static void output_silence(void)
+{
+	output_write(AUDIO_SILENCE);
+}
+
+/* ---- sample pacing --------------------------------------------------- */
 
 static int64_t tick_target;
 static uint32_t pace_rem;
@@ -208,12 +240,13 @@ static void pace_reset(void)
 /*
  * Advance the ideal playhead by (ticks per second / 8000) ticks and sleep
  * the difference to it. The remainder accumulates, so the average rate is
- * exact; being late (SPI write overran) skips the sleep instead of
- * slipping further behind.
+ * exact; being late (a slow decode/SPI write overran) skips the sleep
+ * instead of slipping further behind.
  */
 static void pace_sample(void)
 {
 	pace_rem += CONFIG_SYS_CLOCK_TICKS_PER_SEC;
+
 	while (pace_rem >= AUDIO_SAMPLE_RATE) {
 		tick_target++;
 		pace_rem -= AUDIO_SAMPLE_RATE;
@@ -226,11 +259,132 @@ static void pace_sample(void)
 	}
 }
 
-/* ---- playback ------------------------------------------------------- */
+/* ---- IMA-ADPCM decode ------------------------------------------------ */
+
+/* Standard IMA tables - keep in sync with tools/adpcm_encode.py. */
+static const int16_t adpcm_step_table[89] = {
+	7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+	34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+	157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
+	598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707,
+	1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+	5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+	15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+};
+static const int8_t adpcm_index_table[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+
+struct adpcm_state {
+	const uint8_t *data;
+	uint32_t len;          /* stream bytes */
+	uint32_t samples;      /* exact decoded length */
+	uint32_t pos;          /* read position in data[] */
+	uint32_t emitted;      /* samples emitted so far */
+	int32_t predictor;     /* last decoded sample (signed 16-bit) */
+	int32_t step_index;    /* 0..88 */
+	uint32_t payload_left; /* payload bytes left in the current block */
+	uint32_t nibbles_left; /* valid samples left in the current block */
+	uint8_t byte;          /* byte holding the pending nibble */
+	bool low_next;         /* the low nibble of `byte` comes first */
+};
+
+static void adpcm_start(struct adpcm_state *s, const struct audio_clip *clip)
+{
+	s->data = clip->data;
+	s->len = clip->len;
+	s->samples = clip->samples;
+	s->pos = 0U;
+	s->emitted = 0U;
+	s->predictor = 0;
+	s->step_index = 0;
+	s->payload_left = 0U;
+	s->nibbles_left = 0U;
+	s->byte = 0U;
+	s->low_next = true;
+}
 
 /*
- * Stream one clip. Returns false if a preemption request arrived while
- * playing (checked per sample, so the cut happens within 125 us).
+ * Decode the next sample of the stream. Returns it in the signed 16-bit
+ * domain. Blocks are opened on demand: 4-byte header (int16 LE predictor,
+ * uint8 step index, uint8 reserved), then 2 samples per byte, low nibble
+ * first; only the final block of a stream is shorter than
+ * ADPCM_BLOCK_BYTES, and its pad nibble is never read (the clip stops
+ * after exactly `samples` samples - the timing never shifts).
+ */
+static int32_t adpcm_decode_one(struct adpcm_state *s)
+{
+	if (s->nibbles_left == 0U) {
+		s->predictor =
+			(int16_t)(s->data[s->pos] | ((uint16_t)s->data[s->pos + 1] << 8));
+		s->step_index = s->data[s->pos + 2];
+		s->pos += 4U;
+
+		uint32_t remaining = s->samples - s->emitted;
+
+		s->payload_left = (remaining >= 2U * ADPCM_BLOCK_BYTES)
+					 ? ADPCM_BLOCK_BYTES
+					 : (remaining + 1U) / 2U;
+		s->nibbles_left = remaining;
+		s->low_next = true;
+	}
+
+	uint8_t nib;
+
+	if (s->low_next) {
+		s->byte = s->data[s->pos++];
+		s->payload_left--;
+		nib = s->byte & 0x0FU;
+		s->low_next = false;
+	} else {
+		nib = s->byte >> 4;
+		s->low_next = true;
+	}
+	s->nibbles_left--;
+
+	/* Standard IMA nibble decode - mirrors tools/adpcm_encode.py. */
+	int32_t step = adpcm_step_table[s->step_index];
+	int32_t delta = step >> 3;
+
+	if ((nib & 4U) != 0U) {
+		delta += step;
+	}
+	if ((nib & 2U) != 0U) {
+		delta += step >> 1;
+	}
+	if ((nib & 1U) != 0U) {
+		delta += step >> 2;
+	}
+	if ((nib & 8U) != 0U) {
+		delta = -delta;
+	}
+
+	s->predictor += delta;
+	if (s->predictor > 32767) {
+		s->predictor = 32767;
+	} else if (s->predictor < -32768) {
+		s->predictor = -32768;
+	}
+
+	int32_t idx = s->step_index + adpcm_index_table[nib & 7U];
+
+	if (idx < 0) {
+		idx = 0;
+	} else if (idx > 88) {
+		idx = 88;
+	}
+	s->step_index = idx;
+	s->emitted++;
+
+	return s->predictor;
+}
+
+/* ---- playback -------------------------------------------------------- */
+
+/*
+ * Decode-and-stream one clip. Returns false if a preemption request cut it
+ * short. The request is checked for EVERY sample, so a success/failure
+ * jingle interrupts the drums at sample granularity (about a millisecond),
+ * never at a block boundary; the output is parked at silence before
+ * returning so nothing gets stuck.
  */
 static bool play_clip(const struct audio_clip *clip)
 {
@@ -238,25 +392,43 @@ static bool play_clip(const struct audio_clip *clip)
 		return true;
 	}
 
+	uint32_t gen = atomic_get(&preempt_gen);
+	struct adpcm_state adpcm;
+
+	adpcm_start(&adpcm, clip);
 	pace_reset();
 
-	for (uint32_t i = 0U; i < clip->len; i++) {
-		if (atomic_get(&preempt_flag) != 0) {
+	while (adpcm.emitted < adpcm.samples) {
+		if (atomic_get(&preempt_gen) != gen) {
+			output_silence();
 			return false;
 		}
-#if HAS_DAC
-		/* Write errors are ignored: the timeline must keep running
-		 * even if the DAC flakes, or the game would lose sync. */
-		(void)dac_write_value(dac_dev, 0U,
-				      (uint32_t)clip->data[i] << AUDIO_VOLUME_SHIFT);
-#endif
+
+		int32_t s = adpcm_decode_one(&adpcm);
+		uint32_t v = (uint32_t)(AUDIO_SILENCE + (s >> (int32_t)AUDIO_VOLUME_SHIFT));
+
+		output_write(MIN(v, AUDIO_FULL_SCALE));
 		pace_sample();
 	}
 
 	return true;
 }
 
-/* ---- sequencer ------------------------------------------------------ */
+/* ---- sequencer ------------------------------------------------------- */
+
+static void drop_skippable_oneshots(void)
+{
+	uint8_t keep = 0U;
+
+	for (uint8_t i = 0U; i < oneshot_n; i++) {
+		if (!oneshot_skippable[i]) {
+			oneshot[keep] = oneshot[i];
+			oneshot_skippable[keep] = oneshot_skippable[i];
+			keep++;
+		}
+	}
+	oneshot_n = keep;
+}
 
 static void handle_cmd(const struct audio_cmd *cmd)
 {
@@ -266,6 +438,9 @@ static void handle_cmd(const struct audio_cmd *cmd)
 		holding = false;
 		pending_restart = false;
 		oneshot[0] = &clip_start;
+		oneshot_skippable[0] = true;
+		oneshot[1] = NULL;
+		oneshot_skippable[1] = true;
 		oneshot_n = 1U;
 		break;
 
@@ -273,17 +448,21 @@ static void handle_cmd(const struct audio_cmd *cmd)
 		mode = MODE_GAME;
 		holding = false;
 		pending_restart = true;
-		break;
-
-	case AUDIO_OP_INSTR:
+		pending_gen = cmd->gen;
 		instruction = cmd->arg;
+		/* A success jingle still queued or playing finishes first;
+		 * anything skippable (start prompt, ending jingle) is
+		 * dropped so the round starts right away. */
+		drop_skippable_oneshots();
 		break;
 
 	case AUDIO_OP_SUCCESS: {
-		const struct audio_clip *clip =
-			success_clips[cmd->arg];
+		const struct audio_clip *clip = success_clips[cmd->arg];
 
 		oneshot[0] = (clip != NULL) ? clip : &clip_drums2;
+		oneshot_skippable[0] = false; /* protected from AUDIO_OP_BEGIN */
+		oneshot[1] = NULL;
+		oneshot_skippable[1] = true;
 		oneshot_n = 1U;
 		holding = true;
 		break;
@@ -293,10 +472,10 @@ static void handle_cmd(const struct audio_cmd *cmd)
 		mode = MODE_IDLE;
 		holding = false;
 		pending_restart = false;
-		/* Slim clip set: CLIP_ENDING is NULL, so play_clip() skips
-		 * straight to the start.h prompt. */
-		oneshot[0] = CLIP_ENDING;
+		oneshot[0] = &clip_ending;
+		oneshot_skippable[0] = true;
 		oneshot[1] = &clip_start;
+		oneshot_skippable[1] = true;
 		oneshot_n = 2U;
 		break;
 	}
@@ -307,52 +486,75 @@ static void run_sequencer(void)
 	struct audio_cmd cmd;
 
 	for (;;) {
-		/*
-		 * Command arrival is the preemption point: drain everything
-		 * queued, then clear the flag the per-sample loop saw.
-		 */
-		while (k_msgq_get(&audio_cmdq, &cmd, K_NO_WAIT) == 0) {
-			handle_cmd(&cmd);
-		}
-		atomic_clear(&preempt_flag);
+		bool preempted;
 
 		if (oneshot_n > 0U) {
+			/* Play the queued one-shots. An aborted clip is
+			 * consumed either way - a preempting command has
+			 * already decided what happens next. */
 			const struct audio_clip *clip = oneshot[0];
 
 			oneshot[0] = oneshot[1];
+			oneshot_skippable[0] = oneshot_skippable[1];
 			oneshot_n--;
-			play_clip(clip); /* cuts short on a new preemption */
-			continue;
-		}
+			preempted = !play_clip(clip);
+		} else if (mode == MODE_GAME && !holding) {
+			const struct audio_clip *step;
 
-		if (mode != MODE_GAME || holding) {
-			break; /* idle: wait for the next command */
-		}
-
-		const struct audio_clip *step;
-
-		if (pending_restart) {
-			pos = 0U;
-			pending_restart = false;
-		}
-
-		if (pos == 0U) {
-			/* Publish the round anchor the moment drums1 starts. */
-			anchor_time = k_uptime_get();
-			atomic_inc(&anchor_gen);
-			step = &clip_drums1;
-		} else if ((pos & 1U) != 0U) {
-			/* Odd positions are voice slots. */
-			step = voice_clips[instruction];
-			if (step == NULL) {
-				step = &clip_drums2; /* TWIST/TWIRL: drums only */
+			if (pending_restart) {
+				pos = 0U;
+				fill_is_drums1 = true; /* fills open with drums1 */
+				pending_restart = false;
 			}
-		} else {
-			step = &clip_drums2;
-		}
-		pos++;
 
-		play_clip(step); /* cuts short on a new preemption */
+			if (pos == 0U) {
+				/* Publish the round anchor the moment drums1
+				 * starts (see audio.h): game.c keys every
+				 * deadline off this instant, and the
+				 * generation is the one audio_game_begin()
+				 * handed back to the game. */
+				anchor_time = k_uptime_get();
+				atomic_set(&anchor_gen, (atomic_val_t)pending_gen);
+				step = &clip_drums1;
+			} else if (pos == 1U) {
+				/* The instruction's voice plays ONCE, right
+				 * after drums1; every slot after it is a
+				 * drums1/drums2 fill, alternating. */
+				step = voice_clips[instruction];
+				if (step == NULL) {
+					step = &clip_drums2;
+				}
+			} else {
+				/* Alternate the fills like the toy's beat
+				 * loop: drums1, drums2, drums1, ... instead
+				 * of drums2 forever. */
+				step = fill_is_drums1 ? &clip_drums1 : &clip_drums2;
+				fill_is_drums1 = !fill_is_drums1;
+			}
+			if (pos < 2U) {
+				pos++; /* saturates: the fills loop forever */
+			}
+			preempted = !play_clip(step);
+		} else {
+			break; /* idle (or holding): wait for the next command */
+		}
+
+		if (preempted) {
+			/*
+			 * A preemption request cut the clip. submit() bumps
+			 * the counter and enqueues right after, so the
+			 * command is in the queue or lands within a few
+			 * cycles: wait for it here, at silence, and handle
+			 * it BEFORE anything else plays. This is what makes
+			 * "abort" and "command" one atomic step.
+			 */
+			if (k_msgq_get(&audio_cmdq, &cmd, K_FOREVER) == 0) {
+				handle_cmd(&cmd);
+			}
+			while (k_msgq_get(&audio_cmdq, &cmd, K_NO_WAIT) == 0) {
+				handle_cmd(&cmd);
+			}
+		}
 	}
 }
 
@@ -370,31 +572,28 @@ static void audio_thread_fn(void *p1, void *p2, void *p3)
 		}
 		handle_cmd(&cmd);
 		run_sequencer();
-
-#if HAS_DAC
-		/* Park the DAC at mid-scale while idle. */
 		if (mode == MODE_IDLE && oneshot_n == 0U) {
-			(void)dac_write_value(dac_dev, 0U, AUDIO_MIDSCALE);
+			output_silence(); /* park the buzzer while idle */
 		}
-#endif
 	}
 }
 
-/* ---- API ------------------------------------------------------------ */
+/* ---- API ------------------------------------------------------------- */
 
-static void submit(uint8_t op, uint8_t arg, bool preempt)
+static void submit(uint8_t op, uint8_t arg)
 {
-	struct audio_cmd cmd = { .op = op, .arg = arg };
+	struct audio_cmd cmd = { .op = op, .arg = arg, .gen = 0U };
 
 	if (!ready) {
 		return;
 	}
-	if (preempt) {
-		/* Set before enqueueing so a playing clip aborts into a
-		 * queue that surely holds the request. */
-		atomic_set(&preempt_flag, 1);
-	}
-	(void)k_msgq_put(&audio_cmdq, &cmd, K_NO_WAIT);
+	/*
+	 * Bump BEFORE enqueueing: a playing clip sees the request, aborts
+	 * and then blocks until the command shows up (run_sequencer). The
+	 * counter is never cleared, so the request cannot be lost.
+	 */
+	atomic_inc(&preempt_gen);
+	(void)k_msgq_put(&audio_cmdq, &cmd, K_FOREVER);
 }
 
 int audio_init(void)
@@ -409,14 +608,12 @@ int audio_init(void)
 		static const struct dac_channel_cfg ch = {
 			.channel_id = 0U,
 			.resolution = 12U,
-			.buffered = true,
 		};
-
 		ret = dac_channel_setup(dac_dev, &ch);
 		if (ret < 0) {
 			LOG_WRN("dac_channel_setup failed (%d): no sound", ret);
 		} else {
-			(void)dac_write_value(dac_dev, 0U, AUDIO_MIDSCALE);
+			output_silence();
 		}
 	}
 #else
@@ -441,7 +638,6 @@ int audio_init(void)
 				      audio_thread_fn, NULL, NULL, NULL,
 				      K_PRIO_COOP(CONFIG_NUM_COOP_PRIORITIES - 1),
 				      0, K_NO_WAIT);
-
 	k_thread_name_set(tid, "bopit_audio");
 
 	return 0;
@@ -449,49 +645,70 @@ int audio_init(void)
 
 void audio_play_start(void)
 {
-	submit(AUDIO_OP_START, 0U, true);
+	submit(AUDIO_OP_START, 0U);
 }
 
-void audio_set_instruction(enum bopit_input_id id)
+uint32_t audio_game_begin(enum bopit_input_id id)
 {
-	if ((uint8_t)id < INPUT_COUNT) {
-		submit(AUDIO_OP_INSTR, (uint8_t)id, false);
+	if (!ready || (uint8_t)id >= INPUT_COUNT) {
+		return 0U;
 	}
-}
 
-void audio_game_begin(void)
-{
-	submit(AUDIO_OP_BEGIN, 0U, false);
+	struct audio_cmd cmd = {
+		.op = AUDIO_OP_BEGIN,
+		.arg = (uint8_t)id,
+		/* Assign THIS round's generation now, in submission order.
+		 * The sequencer publishes it as the anchor when this
+		 * round's drums1 actually starts (after any success
+		 * jingle), so the game can wait for exactly this round. */
+		.gen = atomic_add(&round_seq, 1) + 1U,
+	};
+
+	/*
+	 * Cut whatever is playing NOW - except a success jingle: it must
+	 * finish before the next drums1. The decision reads audio-thread
+	 * state racily, but both stale outcomes are benign: a stale
+	 * "jingle playing" only spares a jingle that is about to finish
+	 * anyway, and a stale "nothing playing" cuts nothing or cuts a
+	 * skippable stage, which is what BEGIN does regardless.
+	 */
+	if (oneshot_n == 0U || oneshot_skippable[0]) {
+		atomic_inc(&preempt_gen);
+	}
+
+	(void)k_msgq_put(&audio_cmdq, &cmd, K_FOREVER);
+
+	return cmd.gen;
 }
 
 void audio_play_success(enum bopit_input_id id)
 {
 	if ((uint8_t)id < INPUT_COUNT) {
-		submit(AUDIO_OP_SUCCESS, (uint8_t)id, true);
+		submit(AUDIO_OP_SUCCESS, (uint8_t)id);
 	}
 }
 
 void audio_game_over(void)
 {
-	submit(AUDIO_OP_OVER, 0U, true);
+	submit(AUDIO_OP_OVER, 0U);
 }
 
 uint32_t audio_anchor_generation(void)
 {
-	return atomic_get(&anchor_gen);
+	return (uint32_t)atomic_get(&anchor_gen);
 }
 
 int64_t audio_anchor_time(void)
 {
-	/* anchor_time is written before the generation is bumped, so a
+	/* anchor_time is written before the generation is published, so a
 	 * stable generation means the timestamp is valid. */
 	uint32_t g1, g2;
 	int64_t t;
 
 	do {
-		g1 = atomic_get(&anchor_gen);
+		g1 = (uint32_t)atomic_get(&anchor_gen);
 		t = anchor_time;
-		g2 = atomic_get(&anchor_gen);
+		g2 = (uint32_t)atomic_get(&anchor_gen);
 	} while (g1 != g2);
 
 	return t;
