@@ -12,6 +12,7 @@ static const struct bopit_input *const registry[INPUT_COUNT] = {
 	[INPUT_MOVE] = &input_move,
 	[INPUT_WARM] = &input_warm,
 	[INPUT_SAY] = &input_say,
+	[INPUT_BOP] = &input_bop,
 };
 
 static uint32_t available;

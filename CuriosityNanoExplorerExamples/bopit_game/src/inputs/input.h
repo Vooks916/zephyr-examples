@@ -18,6 +18,7 @@ enum bopit_input_id {
 	INPUT_MOVE,
 	INPUT_WARM,
 	INPUT_SAY,
+	INPUT_BOP,
 	INPUT_COUNT
 };
 
@@ -38,6 +39,6 @@ struct bopit_input {
 };
 
 extern const struct bopit_input input_cover, input_touch, input_twirl,
-	input_twist, input_move, input_warm, input_say;
+	input_twist, input_move, input_warm, input_say, input_bop;
 
 #endif

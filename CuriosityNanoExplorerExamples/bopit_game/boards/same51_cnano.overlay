@@ -5,8 +5,8 @@
  *
  * Merged from the same51_cnano overlays of: ambient_light, proximity_sensor,
  * capacitive_touch, joystick_oled, potentiometer_reading, temperature_sensor,
- * rgb_ring, snake_game, microphone (branch `microphone`) and speaker (audio,
- * commented out).
+ * rgb_ring, snake_game, microphone (branch `microphone`), logo_touch and
+ * speaker (audio, now active).
  *
  * Explorer I2C bus -> PA12 (SDA) / PA13 (SCL), SERCOM2, 400 kHz (board default, GCLK1 60 MHz)
  *   - OLED SSD1306 128x64     @ 0x3D
@@ -15,6 +15,31 @@
  *   - MCP9808 temperature     @ 0x1C
  * ADC0:  AIN6 = PA06 microphone, AIN7 = PA07 potentiometer (as in examples)
  * RGB ring WS2812B:   PB04 (Explorer IO 27), bit-banged GPIO driver
+ * Logo touch button:  PA03 (PTC Y0), wired to J404 SENSOR (Explorer IO 36)
+ * Speaker ("buzzer"): MCP4821 on SERCOM1, DAC CS PB05 (IO 26), on-board,
+ *                     SPEAKER ENABLE PB14 (IO 12) - see below
+ *
+ * Board setup (also in README):
+ *  1. Jumper wire from IO 36 to the SENSOR pin at J404, and REMOVE the pin
+ *     jumper connecting IO 36 and DAC LDAC (logo_touch example).
+ *  2. With that jumper removed, PA03 belongs to the touch pad, so the DAC
+ *     node below has NO ldac-gpios (unlike the speaker example). Instead
+ *     jumper the DAC LDAC position to GND so the MCP4821 latches its output
+ *     register on every CS rising edge. If the speaker plays only one
+ *     stuck/garbled sample per clip, this jumper is the first thing to
+ *     check.
+ *  3. Nothing else to wire for the speaker: DAC, amplifier and speaker are
+ *     on the Explorer board.
+ *
+ * ADC0 is shared: the QTouch library (logo touch) and the Zephyr ADC driver
+ * (potentiometer + microphone) both use ADC0, which is also the touch
+ * controller's converter. Unlike the logo_touch example, ADC0 is therefore
+ * kept ENABLED here and its generic clock is moved to the 8 MHz GCLK3 the
+ * QTouch configuration was generated for. Access is serialized in
+ * src/touch/qtouch/qtouch_backend.c: touch measurements run on demand from
+ * the game thread with the ADC0 RESRDY interrupt masked outside the
+ * measurement window, while the (polling) Zephyr ADC driver reads the
+ * potentiometer and microphone between measurements.
  *
  * Conflicts resolved (see README):
  *  - OLED compatible: most examples use "solomon,ssd1306b", ambient_light and
@@ -27,13 +52,12 @@
  *  - ADC reference: pot used ADC_REF_INTERNAL, mic ADC_REF_VDD_1. Both
  *    channels are kept as in their examples; src/hw/analog.c re-runs
  *    adc_channel_setup() when switching channel (REFCTRL is global).
- *  - joystick_oled restated SERCOM2 (pinctrl, clocks). Not needed: the board
- *    already enables SERCOM2 as I2C, the other examples rely on that.
  */
 
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/adc/adc.h>
 #include <zephyr/dt-bindings/led/led.h>
+#include <zephyr/dt-bindings/clock/mchp_sam_d5x_e5x_clock.h>
 
 / {
 	chosen {
@@ -44,6 +68,8 @@
 		temperature-sensor = &temperature_sensor;
 		led-strip = &rgb_ring;
 		i2c-controller = &sercom2;
+		speaker-dac = &mcp4821;
+		speaker-enable = &speaker_en;
 	};
 
 	zephyr,user {
@@ -58,6 +84,28 @@
 		color-mapping = <LED_COLOR_ID_GREEN
 				 LED_COLOR_ID_RED
 				 LED_COLOR_ID_BLUE>;
+	};
+};
+
+/*
+ * 8 MHz ADC0 clock (120 MHz FDPLL0 / 15), the clock the MCC QTouch
+ * configuration was generated for. With PRSC_DIV_SEL_4 the PTC runs at
+ * 2 MHz. The potentiometer/microphone channel settings (slow polling,
+ * full re-setup per read) are insensitive to the resulting conversion rate.
+ */
+&gclkgen {
+	gclkgen3 {
+		subsystem = <CLOCK_MCHP_GCLKGEN_ID_GEN3>;
+		gclkgen-div-factor = <15>;
+		gclkgen-run-in-standby-en = <1>;
+		gclkgen-src = "fdpll0";
+		gclkgen-en = <1>;
+	};
+};
+
+&gclkperiph {
+	adc0 {
+		gclkperiph-src = "gclk3";
 	};
 };
 
@@ -93,6 +141,7 @@
 	};
 };
 
+/* ENABLED: QTouch shares ADC0 with it instead of owning it (see above). */
 &adc0 {
 	#address-cells = <1>;
 	#size-cells = <0>;
@@ -119,52 +168,54 @@
 };
 
 /*
- * AUDIO EXTENSION (speaker example) - uncomment when audio is implemented and
- * copy dts/bindings/microchip,mcp4821.yaml + src/dac_mcp4821.c from the
- * speaker example. Pins: SERCOM1 PA16 MOSI / PA17 SCK / PA19 MISO, DAC CS
- * PB05, DAC LDAC PA03, SPEAKER ENABLE PB14.
- * No pin conflict with anything above (I2C PA12/13, ADC PA06/07, ring PB04).
- *
- * &pinctrl {
- *	sercom1_spi_default: sercom1_spi_default {
- *		group1 {
- *			pinmux = <PA16C_SERCOM1_PAD0>, <PA17C_SERCOM1_PAD1>,
- *				 <PA19C_SERCOM1_PAD3>;
- *		};
- *	};
- * };
- *
- * &sercom1 {
- *	compatible = "microchip,sercom-g1-spi";
- *	status = "okay";
- *	#address-cells = <1>;
- *	#size-cells = <0>;
- *	dipo = <3>;
- *	dopo = <0>;
- *	pinctrl-0 = <&sercom1_spi_default>;
- *	pinctrl-names = "default";
- *	cs-gpios = <&portb 5 GPIO_ACTIVE_LOW>;
- *	mcp4821: dac@0 {
- *		compatible = "microchip,mcp4821";
- *		reg = <0>;
- *		spi-max-frequency = <1000000>;
- *		#io-channel-cells = <1>;
- *		gain-1x;
- *		ldac-gpios = <&porta 3 GPIO_ACTIVE_HIGH>;
- *	};
- * };
- *
- * / {
- *	speaker_ctrl {
- *		compatible = "gpio-leds";
- *		speaker_en: speaker_en {
- *			gpios = <&portb 14 GPIO_ACTIVE_HIGH>;
- *			label = "SPEAKER_ENABLE";
- *		};
- *	};
- *	aliases {
- *		speaker-dac = &mcp4821;
- *		speaker-enable = &speaker_en;
- *	};
- * };
+ * On-board speaker ("buzzer"): MCP4821 SPI DAC -> Class-D amp -> 8 ohm
+ * speaker (Explorer user guide 7.2), exactly the `speaker` example's
+ * hardware path. No wiring needed. Pins (Curiosity-Nano-Explorer-Pinouts,
+ * SAM E51 page): SERCOM1 PA16 MOSI / PA17 SCK / PA19 MISO, DAC CS PB05
+ * (Explorer IO 26), SPEAKER ENABLE PB14 (IO 12). DAC LDAC is PA03 (IO 36),
+ * which this game uses for the logo touch pad instead - hence no
+ * ldac-gpios here and the LDAC-to-GND jumper above. No pin conflict with
+ * the touch pad, I2C (PA12/13), ADC (PA06/07) or the RGB ring (PB04).
  */
+
+&pinctrl {
+	sercom1_spi_default: sercom1_spi_default {
+		group1 {
+			pinmux = <PA16C_SERCOM1_PAD0>, <PA17C_SERCOM1_PAD1>,
+				 <PA19C_SERCOM1_PAD3>;
+		};
+	};
+};
+
+&sercom1 {
+	compatible = "microchip,sercom-g1-spi";
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+	dipo = <3>;
+	dopo = <0>;
+	pinctrl-0 = <&sercom1_spi_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&portb 5 GPIO_ACTIVE_LOW>;
+
+	mcp4821: dac@0 {
+		compatible = "microchip,mcp4821";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+		#io-channel-cells = <1>;
+		gain-1x;
+		/* PA03 (IO 36) is the logo touch line here: no ldac-gpios.
+		 * Latch the output register by holding the DAC-side LDAC at
+		 * GND with a jumper. */
+	};
+};
+
+/ {
+	speaker_ctrl {
+		compatible = "gpio-leds";
+		speaker_en: speaker_en {
+			gpios = <&portb 14 GPIO_ACTIVE_HIGH>; /* IO 12 SPEAKER ENABLE */
+			label = "SPEAKER_ENABLE";
+		};
+	};
+};

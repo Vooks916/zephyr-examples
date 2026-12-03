@@ -3,10 +3,27 @@
 #ifndef BOPIT_GAME_CONFIG_H_
 #define BOPIT_GAME_CONFIG_H_
 
-/* Round timing */
-#define ROUND_TIME_START_MS     4000U
-#define ROUND_TIME_STEP_MS       150U   /* subtracted per point scored */
-#define ROUND_TIME_MIN_MS       1200U
+/*
+ * Round timing is anchored to the audio sequencer (src/audio.c). A round
+ * starts when its drums1 clip starts (the audio anchor in audio.h) and must
+ * be completed before the end of the last voice/drums2 slot, so deadlines
+ * always land on a slot boundary:
+ *
+ *   | drums1 1375 ms | slot 1: voice 682 ms | slot 2: drums2 | ... |
+ *   ^ anchor (round starts)                        ^ deadline
+ *
+ * Slot 1 announces the instruction, the remaining slots are drums2 fills.
+ * ROUND_SLOTS shrinks from 4 (4103 ms) via 3 (3421 ms) to 2 (2739 ms) as the
+ * score grows. An input's extra_time_ms (Warm it!, Twirl it!) is added after
+ * the last full slot and can push the deadline into a slot; the game over
+ * jingle preempts the music cleanly anyway.
+ */
+#define AUDIO_DRUMS1_MS        1375U   /* length of the drums1.h clip */
+#define AUDIO_SLOT_MS           682U   /* length of a voice or drums2 clip */
+#define ROUND_SLOTS_START         4U   /* slots after drums1 at score 0 */
+#define ROUND_SLOTS_SHRINK_EVERY  5U   /* one slot less per 5 points */
+#define ROUND_SLOTS_MIN           2U   /* floor (voice + 1 drum fill) */
+
 #define ROUND_SETTLE_MS          250U   /* inputs ignored right after arming */
 #define GAME_OVER_LOCKOUT_MS    1500U   /* before "any input" restarts */
 #define POLL_PERIOD_MS            20U
