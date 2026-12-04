@@ -1,7 +1,10 @@
 /{
     chosen {
         zephyr,display = &ssd1306;
-        zephyr,console = &sercom5;
+    };
+
+    aliases { 
+        ble-uart = &sercom4;
     };
 };
 
