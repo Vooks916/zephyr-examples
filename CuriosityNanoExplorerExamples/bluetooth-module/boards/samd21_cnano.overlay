@@ -2,6 +2,10 @@
     chosen {
         zephyr,display = &ssd1306;
     };
+
+    aliases { 
+        ble-uart = &sercom0;
+    };
 };
 
 &sercom4 {
