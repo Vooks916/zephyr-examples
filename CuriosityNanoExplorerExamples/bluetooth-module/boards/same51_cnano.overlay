@@ -1,6 +1,7 @@
 /{
     chosen {
         zephyr,display = &ssd1306;
+        zephyr,console = &sercom5;
     };
 };
 
