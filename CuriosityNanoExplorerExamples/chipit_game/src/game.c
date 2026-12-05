@@ -9,6 +9,9 @@
  *   ROUND --target COMPLETE--> success clip, then the next round (drums1)
  *         |--wrong input / deadline--> ending.h + start.h prompt
  *
+ * With CONFIG_CHIPIT_NO_WRONG_MOVE (default y) the wrong-input exit is
+ * compiled out: the deadline is the only way to lose a round.
+ *
  * A round is timed from its "audio anchor" - the moment its drums1 clip
  * starts (see audio.h) - not from when start_round() runs: the sequencer
  * first has to finish the success jingle of the previous round (or the
@@ -213,11 +216,17 @@ void game_step(void)
 			start_round();
 			break;
 		}
-		for (int i = 0; i < INPUT_COUNT; i++) {
-			if (i != (int)target && st[i] != INPUT_IDLE && inputs_get(i)->can_fail &&
-			    !(t->ignore_mask & BIT(i))) {
-				game_over("Wrong move!");
-				return;
+		/* CONFIG_CHIPIT_NO_WRONG_MOVE defaults to y (see Kconfig):
+		 * with it set, a wrong action is simply ignored and only
+		 * the deadline can end the round. */
+		if (!IS_ENABLED(CONFIG_CHIPIT_NO_WRONG_MOVE)) {
+			for (int i = 0; i < INPUT_COUNT; i++) {
+				if (i != (int)target && st[i] != INPUT_IDLE &&
+				    inputs_get(i)->can_fail &&
+				    !(t->ignore_mask & BIT(i))) {
+					game_over("Wrong move!");
+					return;
+				}
 			}
 		}
 		if (now >= round_deadline) {

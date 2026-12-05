@@ -1,3 +1,10 @@
+# Explorer Chip It! game
+
+A "Chip It!" reaction game for the Curiosity Nano Explorer. The OLED shows an instruction in large
+text, such as **TWIST / IT!**, the same instruction is *announced through the board's buzzer
+circuit*, and you have to do that action before the music runs out. The time bar on the OLED and
+the white segments on the RGB ring show how much time is left.
+
 ## Epilepsy and photosensitivity warning
 
 This game drives the OLED display and the RGB LED ring with rapidly changing, high-contrast
@@ -15,13 +22,6 @@ Before playing - or before letting anyone else play, especially children - note 
 - Play in a well-lit room and keep some distance from the display; do not play while drowsy.
 
 If you demo, share, or distribute this project, keep this warning with it.
-
-# Explorer Chip It! game
-
-A "Chip It!" reaction game for the Curiosity Nano Explorer. The OLED shows an instruction in large
-text, such as **TWIST / IT!**, the same instruction is *announced through the board's buzzer
-circuit*, and you have to do that action before the music runs out. The time bar on the OLED and
-the white segments on the RGB ring show how much time is left.
 
 ## Sound: the board's own buzzer
 
@@ -59,6 +59,12 @@ CHIP IT! - touching the main logo - doubles as the "any input" starter and resta
 the logo during another instruction is a wrong action. Every instruction has its own voice and
 success clip in `audio/` (TWIST IT! and TWIRL IT! included). All thresholds and timings live in
 `src/game_config.h`.
+
+## Game options (Kconfig)
+
+| Kconfig | Default | Effect |
+|---|---|---|
+| `CHIPIT_NO_WRONG_MOVE` | **on** | A wrong action is ignored: the only way to fail a round is the timer ("Too slow!"). Set `CONFIG_CHIPIT_NO_WRONG_MOVE=n` in `prj.conf` to restore the classic toy rule where a wrong action ends the game. |
 
 ## How a round sounds
 
@@ -143,6 +149,14 @@ It accepts 8/16/32-bit WAV files or the legacy 8-bit unsigned PCM headers, resam
 mono, and emits a header with the exact sample count of the source. The encoder is Python-only,
 needs no third-party packages, and is the authoritative tool for the `audio/` set.
 
+**Pacing note (chipmunk fix):** samples are paced against absolute system-tick targets. If an
+interrupt-blocked stretch (the WS2812B ring bit-banging, an OLED refresh) makes playback fall
+behind by more than ~2 ms, `pace_sample()` re-anchors the playhead to the current tick instead of
+free-running to catch up - rushing the catch-up is what made long clips play "fast forward"
+(high-pitched "chipmunk mode"). With the re-anchor, every sample is still emitted at the exact
+8 kHz spacing; a stall only shifts the remaining audio slightly later, and never accumulates
+across clips.
+
 ## The interrupt engine (why the jingles always cut in)
 
 - **Sample-level abort:** preemption requests are checked for every 125 us sample, so a
@@ -192,7 +206,7 @@ and need no per-board audio code. Use the repo's Zephyr fork (`capstone/demo`, s
 repo README). It contains the board files and the SAM support for `ws2812-gpio`. Then:
 
 ```
-west build -p always -b samd21_cnano CuriosityNanoExplorerExamples/chipit_game
+west build -p always -b samd21_cnano CuriosityNanoExplorerExamples/bopit_game
 west flash
 ```
 

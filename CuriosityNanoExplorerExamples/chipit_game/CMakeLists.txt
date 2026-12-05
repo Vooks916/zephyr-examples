@@ -9,7 +9,7 @@ cmake_minimum_required(VERSION 3.20.0)
 list(APPEND DTS_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
-project(chipit_game)
+project(bopit_game)
 
 target_include_directories(app PRIVATE
 	src
@@ -71,6 +71,6 @@ else()
   # Other boards build without the logo button; input_chip reports itself
   # unavailable at runtime via the stub backend.
   target_sources(app PRIVATE src/touch/touch_backend_stub.c)
-  message(WARNING "chipit_game: no logo touch backend for this board; "
+  message(WARNING "bopit_game: no logo touch backend for this board; "
                   "the CHIP IT! (logo) input will be unavailable")
 endif()

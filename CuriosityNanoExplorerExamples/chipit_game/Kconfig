@@ -1,0 +1,14 @@
+# Chip It! game - application Kconfig.
+
+mainmenu "Chip It! game"
+
+config CHIPIT_NO_WRONG_MOVE
+	bool "Ignore wrong inputs (only the round timer can end a round)"
+	default y
+	help
+	  When enabled (the default), doing a non-target action during a round
+	  does nothing at all: the only way to fail is to run out of time
+	  ("Too slow!"). Clear this option to bring back the classic toy rule
+	  where a wrong action ends the game immediately.
+
+source "Kconfig.zephyr"
