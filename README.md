@@ -8,6 +8,10 @@ This repository contains example Zephyr applications that run on the Curiosity N
 * SAM E51 Curiosity Nano (SAME51J20A)
 * Curiosity Nano Explorer development board
 
+## Driver Changes
+
+These applications depend on changes we made to Zephyr drivers and the Atmel HAL. See [DRIVER_CHANGES.md](DRIVER_CHANGES.md) for a summary of each change.
+
 ## Setup
 
 ### 1. Install Zephyr
