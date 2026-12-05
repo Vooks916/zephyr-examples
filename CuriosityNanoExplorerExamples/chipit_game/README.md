@@ -1,3 +1,21 @@
+## Epilepsy and photosensitivity warning
+
+This game drives the OLED display and the RGB LED ring with rapidly changing, high-contrast
+flashes and animations, and couples them to sudden sounds. For some people this kind of
+stimulation can trigger seizures or other symptoms of photosensitive epilepsy, including in
+people with no previous history of epilepsy.
+
+Before playing - or before letting anyone else play, especially children - note the following:
+
+- If you or a family member has ever had seizures or blackouts triggered by flashing lights,
+  consult a doctor before using this project.
+- Stop immediately and rest away from the display if you experience dizziness, altered vision,
+  eye or muscle twitching, involuntary movements, disorientation, or loss of awareness, and
+  consult a doctor.
+- Play in a well-lit room and keep some distance from the display; do not play while drowsy.
+
+If you demo, share, or distribute this project, keep this warning with it.
+
 # Explorer Chip It! game
 
 A "Chip It!" reaction game for the Curiosity Nano Explorer. The OLED shows an instruction in large
