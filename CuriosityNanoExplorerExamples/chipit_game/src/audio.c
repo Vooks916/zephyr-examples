@@ -228,6 +228,11 @@ static void output_silence(void)
 
 /* ---- sample pacing --------------------------------------------------- */
 
+/* How far behind the ideal playhead we may fall before re-anchoring. A lag
+ * of a tick or two (sleep-boundary overshoot) is caught up silently; anything
+ * beyond ~2 ms is a real stall, and rushing it would be audible. */
+#define PACE_MAX_LAG_TICKS (CONFIG_SYS_CLOCK_TICKS_PER_SEC / 500)
+
 static int64_t tick_target;
 static uint32_t pace_rem;
 
@@ -256,6 +261,18 @@ static void pace_sample(void)
 
 	if (delta > 0) {
 		k_sleep(K_TICKS((k_ticks_t)delta));
+	} else if (delta < -(int64_t)PACE_MAX_LAG_TICKS) {
+		/* We fell hopelessly behind - an interrupt-blocked stretch
+		 * such as the WS2812B ring bit-banging or an OLED refresh.
+		 * Free-running to catch up would rush the remaining samples
+		 * and raise their pitch ("fast forward" / chipmunk mode).
+		 * Re-anchor the playhead to the current tick instead: the
+		 * stalled stretch just plays late, and every sample after
+		 * it goes out at the exact 8 kHz spacing again. play_clip()
+		 * re-anchors at every clip start, so the lost time never
+		 * accumulates across clips. */
+		tick_target = k_uptime_ticks();
+		pace_rem = 0U;
 	}
 }
 
