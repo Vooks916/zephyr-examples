@@ -17,14 +17,19 @@
  *   is resolved. Every consumer of ADC0 runs on the game thread, so the
  *   potentiometer/microphone reads and the touch measurements are
  *   serialized by construction;
- * - the ADC0 RESRDY interrupt is connected to the touch library's handler
- *   (touch.c's ADC0_1_Handler) but kept DISABLED outside a measurement
- *   window, so the QTouch handler can never steal a conversion-complete
- *   flag that the (polling) Zephyr ADC driver is waiting for;
+ * - the ADC0 RESRDY interrupt is shared by re-pointing its handler with
+ *   irq_connect_dynamic(): outside a measurement window it belongs to the
+ *   Zephyr ADC driver (whose synchronous adc_read() completes through it),
+ *   inside a window it belongs to the touch library's handler (touch.c's
+ *   ADC0_1_Handler). A second static IRQ_CONNECT() on the same line is
+ *   rejected at build time by gen_isr_tables, which is why the handler is
+ *   installed dynamically instead (CONFIG_DYNAMIC_INTERRUPTS=y in
+ *   boards/same51_cnano.conf);
  * - ADC0 is put into the state the generated Harmony ADC0_Initialize()
- *   leaves it in before every touch measurement and shut down afterwards,
- *   since the Zephyr ADC driver reprograms the same registers for its own
- *   reads (and vice versa).
+ *   leaves it in before every touch measurement and left ENABLED and idle
+ *   afterwards, since the Zephyr ADC driver reprograms the same registers
+ *   for its own reads - and it only sets CTRLA.ENABLE once at init, so it
+ *   must never be handed a disabled ADC.
  */
 
 #include <errno.h>
@@ -36,6 +41,7 @@
 #include <zephyr/drivers/clock_control/mchp_clock_control.h>
 #include <zephyr/irq.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sw_isr_table.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 
@@ -45,6 +51,7 @@
 #include "peripheral/rtc/plib_rtc.h"
 #include "touch/touch.h"
 #include "../touch_backend.h"
+#include "../../hw/hw.h"
 
 #define ADC0_NODE DT_NODELABEL(adc0)
 
@@ -87,6 +94,13 @@ static uintptr_t rtc_context;
 static uint32_t rtc_period_ms;
 
 static uint32_t irq_num;
+
+/* The Zephyr ADC driver's RESRDY handler, saved at init so that
+ * qtouch_measure_cycle() can hand the line back to it after every touch
+ * measurement window (see touch_backend_init()). */
+static struct _isr_table_entry adc_resrdy_isr_entry;
+static unsigned int adc_resrdy_priority;
+
 static bool initialized;
 
 /*
@@ -190,6 +204,13 @@ static void qtouch_init_adc(void)
 	adc_registers_t *adc = ADC0_REGS;
 	uint32_t sw0 = *(const volatile uint32_t *)SW0_ADDR;
 
+	/* ENABLE must be cleared first: SWRST and the other enable-protected
+	 * writes below are discarded while the core (possibly still running
+	 * as the PTC from the previous window) is enabled. */
+	adc->ADC_CTRLA &= ~ADC_CTRLA_ENABLE_Msk;
+	while (adc->ADC_SYNCBUSY != 0U) {
+	}
+
 	adc->ADC_CTRLA = ADC_CTRLA_SWRST_Msk;
 	while ((adc->ADC_SYNCBUSY & ADC_SYNCBUSY_SWRST_Msk) != 0U) {
 	}
@@ -234,8 +255,8 @@ static void qtouch_configure_pin(void)
  * included) until the key state is resolved or the cycle times out.
  *
  * Runs with the RESRDY interrupt enabled only for the duration of the
- * cycle, and leaves ADC0 disabled with its flags cleared for the Zephyr
- * ADC driver.
+ * cycle, and leaves ADC0 ENABLED and idle (conversions stopped, flags
+ * cleared) for the Zephyr ADC driver, which never re-enables it itself.
  *
  * Returns 0 on success, -ETIMEDOUT if the cycle did not resolve in time,
  * or -EIO if the library reported an error.
@@ -247,6 +268,9 @@ static int qtouch_measure_cycle(void)
 
 	qtouch_init_adc();
 
+	/* Take the RESRDY line for the touch library for the duration of the
+	 * cycle; the Zephyr ADC driver owns it at all other times. */
+	irq_connect_dynamic(irq_num, QTOUCH_IRQ_PRIORITY, qtouch_isr, NULL, 0);
 	irq_enable(irq_num);
 
 	/* touch_timer_handler() sets the library's measure flag and advances
@@ -273,12 +297,38 @@ static int qtouch_measure_cycle(void)
 		waited_ms++;
 	}
 
-	irq_disable(irq_num);
-
-	/* Leave a clean ADC0 for the Zephyr driver: conversions stopped,
-	 * conversion-complete flag cleared (written 1 to clear). */
+	/* Leave ADC0 ENABLED and idle for the Zephyr ADC driver: the driver
+	 * only sets CTRLA.ENABLE once at init and never re-enables a disabled
+	 * ADC, so leaving it off here would hang the next synchronous
+	 * adc_read() forever (the pot read right after the first touch window
+	 * froze the game on the start screen). Disable first so the
+	 * enable-protected CTRLB write is accepted even if the touch library
+	 * left the core running, then re-enable with FREERUN off. */
 	ADC0_REGS->ADC_CTRLA &= ~ADC_CTRLA_ENABLE_Msk;
+	while (ADC0_REGS->ADC_SYNCBUSY != 0U) {
+	}
+	ADC0_REGS->ADC_CTRLB &= ~ADC_CTRLB_FREERUN_Msk;
+	while (ADC0_REGS->ADC_SYNCBUSY != 0U) {
+	}
 	ADC0_REGS->ADC_INTFLAG = ADC_INTFLAG_Msk;
+
+	ADC0_REGS->ADC_CTRLA |= ADC_CTRLA_ENABLE_Msk;
+	while (ADC0_REGS->ADC_SYNCBUSY != 0U) {
+	}
+
+	/* Hand the RESRDY line back to the Zephyr ADC driver and re-arm the
+	 * RESRDY interrupt in the peripheral: the driver only enables it once
+	 * at init, and qtouch_init_adc()'s software reset cleared it. Its
+	 * synchronous adc_read() would block forever otherwise. */
+	irq_connect_dynamic(irq_num, adc_resrdy_priority,
+			    adc_resrdy_isr_entry.isr, adc_resrdy_isr_entry.arg, 0);
+	irq_enable(irq_num);
+	ADC0_REGS->ADC_INTENSET = ADC_INTENSET_RESRDY_Msk;
+
+	/* The touch window left its mux/reference/prescaler in ADC0; force
+	 * the next pot/mic read to re-run adc_channel_setup_dt() instead of
+	 * trusting analog.c's channel cache. */
+	analog_force_reconfig();
 
 	return status;
 }
@@ -299,15 +349,35 @@ int touch_backend_init(void)
 	qtouch_configure_pin();
 
 	irq_num = DT_IRQ_BY_NAME(ADC0_NODE, resrdy, irq);
+	adc_resrdy_priority = DT_IRQ_BY_NAME(ADC0_NODE, resrdy, priority);
 
-	IRQ_CONNECT(DT_IRQ_BY_NAME(ADC0_NODE, resrdy, irq), QTOUCH_IRQ_PRIORITY, qtouch_isr, NULL,
-		    0);
+	/*
+	 * The Zephyr ADC driver registered its own handler on the ADC0 RESRDY
+	 * line when it initialized (POST_KERNEL, before this app-level init);
+	 * a second static IRQ_CONNECT() on the same line is rejected at build
+	 * time by gen_isr_tables. Save its table entry so that
+	 * qtouch_measure_cycle() can install the touch library's handler for
+	 * the duration of a measurement window and hand the line back
+	 * afterwards (CONFIG_DYNAMIC_INTERRUPTS is enabled in
+	 * boards/same51_cnano.conf).
+	 */
+#if defined(CONFIG_GEN_SW_ISR_TABLE_SWITCH)
+	(void)get_isr_entry(irq_num, &adc_resrdy_isr_entry);
+#else
+	adc_resrdy_isr_entry = _sw_isr_table[irq_num];
+#endif
+	if (adc_resrdy_isr_entry.isr == NULL) {
+		printk("no ADC driver handler on ADC0 RESRDY irq %u\n", irq_num);
+		return -ENODEV;
+	}
 
 	/* touch_init() configures the PTC via the library and registers the
 	 * (no-op) RTC timer shim. */
 	touch_init();
 
-	irq_disable(irq_num);
+	/* The RESRDY line stays enabled and owned by the Zephyr ADC driver
+	 * between measurement windows; qtouch_measure_cycle() swaps handlers
+	 * for the duration of each window. */
 
 	/* Let the first cycles complete node calibration and fill the
 	 * reference. Results are discarded; transient timeouts are fine

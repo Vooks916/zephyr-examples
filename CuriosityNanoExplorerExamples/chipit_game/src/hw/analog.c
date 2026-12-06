@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Potentiometer (potentiometer_reading example, AIN7) and microphone
- * (microphone branch, AIN6) share ONE SAM ADC.
+ * (microphone branch, AIN6 on D21 / AIN4 on E51) share ONE SAM ADC.
  *
  * Conflict: the examples use different references (pot: ADC_REF_INTERNAL,
  * mic: ADC_REF_VDD_1_2 on SAMD21 / ADC_REF_VDD_1 on SAME51). Zephyr's
@@ -79,4 +79,12 @@ int analog_read_mic_level(uint32_t samples, int32_t *level)
 		*level = hi - lo;
 	}
 	return ret;
+}
+
+void analog_force_reconfig(void)
+{
+	/* Force the next select_channel() to re-run adc_channel_setup_dt():
+	 * used by the QTouch backend, whose measurement windows leave a
+	 * different mux/reference configuration in the shared ADC. */
+	active = NULL;
 }

@@ -24,10 +24,13 @@ int vcnl4200_init(void);
 int vcnl4200_read_als(uint16_t *value);
 int vcnl4200_read_ps(uint16_t *value);
 
-/* SAM ADC: potentiometer (AIN7) and microphone (AIN6) */
+/* SAM ADC: potentiometer (AIN7) and microphone (AIN6 on D21 / AIN4 on E51) */
 int analog_init(void);
 int analog_read_pot(int32_t *value);
 /* Peak-to-peak level over `samples` reads. */
 int analog_read_mic_level(uint32_t samples, int32_t *level);
+/* Force the next analog read to re-run adc_channel_setup_dt() (the QTouch
+ * measurement windows reconfigure the shared ADC behind analog.c's back). */
+void analog_force_reconfig(void);
 
 #endif

@@ -27,6 +27,7 @@ int main(void)
 	(void)audio_init();
 
 	avail = inputs_init();
+	printk("inputs available: 0x%02x\n", avail);
 	if (avail == 0U) {
 		printk("No inputs available\n");
 		ui_show_game_over(0, 0, "No sensors!");
@@ -34,6 +35,7 @@ int main(void)
 	}
 
 	game_init(BIT_MASK(INPUT_COUNT) & ~avail);
+	printk("init done - entering game loop\n");
 	while (true) {
 		game_step();
 		k_msleep(POLL_PERIOD_MS);
