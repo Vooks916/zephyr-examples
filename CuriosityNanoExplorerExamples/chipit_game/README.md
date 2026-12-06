@@ -53,7 +53,7 @@ mid-scale (2048 with `gain-1x`) is silence; clip volume is set in firmware with
 | TWIST IT! | potentiometer, ADC AIN7 | change of at least 400 / 4095 in either direction |
 | MOVE IT! | VCNL4200 proximity | proximity count **rises** by at least 30 counts or 50 % |
 | WARM IT! | MCP9808 @0x1C | temperature **rises** by at least 0.375 °C (+3 s extra time) |
-| SAY IT! | microphone, ADC AIN6 (branch `microphone`) | peak-to-peak level of a 64-sample window rises by at least 200 counts or 100 %; the mic only listens **after the voice clip is done** (fresh baseline then) |
+| SAY IT! | microphone, ADC AIN6 on SAM D21 / AIN4 on SAM E51 (branch `microphone`) | peak-to-peak level of a 64-sample window rises by at least 200 counts or 100 %; the mic only listens **after the voice clip is done** (fresh baseline then) |
 
 CHIP IT! - touching the main logo - doubles as the "any input" starter and restarter, and touching
 the logo during another instruction is a wrong action. Every instruction has its own voice and
@@ -206,7 +206,7 @@ and need no per-board audio code. Use the repo's Zephyr fork (`capstone/demo`, s
 repo README). It contains the board files and the SAM support for `ws2812-gpio`. Then:
 
 ```
-west build -p always -b samd21_cnano CuriosityNanoExplorerExamples/bopit_game
+west build -p always -b samd21_cnano CuriosityNanoExplorerExamples/chipit_game
 west flash
 ```
 
@@ -283,11 +283,20 @@ generated for), and access is serialized in `src/touch/qtouch/qtouch_backend.c`:
 - Touch measurements run **on demand** from the game thread (`touch_backend_read()`), not from a
   background thread: the backend triggers `touch_timer_handler()`, pumps `touch_process()` until
   the measurement completes (with a timeout), then hands the reading to `input_chip.c`.
-- Outside such a measurement window the ADC0 `RESRDY` interrupt is masked, so the QTouch library
-  cannot steal the flag out from under the (polling) Zephyr ADC driver; the pot and microphone
-  reads of `analog.c` run between measurements.
+- The ADC0 `RESRDY` interrupt is shared by re-pointing its handler: outside a measurement
+  window it belongs to the Zephyr ADC driver (whose synchronous `adc_read()` completes
+  through it); inside a window `qtouch_measure_cycle()` installs the QTouch library's
+  handler with `irq_connect_dynamic()` and hands the line back afterwards. That is why
+  `CONFIG_DYNAMIC_INTERRUPTS=y` is set in `boards/same51_cnano.conf`: a second static
+  `IRQ_CONNECT()` on the same line would be rejected at build time by `gen_isr_tables.py`.
+  The pot and microphone reads of `analog.c` run between measurement windows.
 - Both sides run on the game thread, so the sharing is safe by construction. Expect a slightly
   longer poll tick whenever a touch measurement is taken.
+
+Note the channels: on the SAM E51 the Explorer's microphone is on ADC0 **AIN4**, not AIN6
+as on the SAM D21 (the updated `microphone` example reads `channel@4`). The SAME51
+overlay therefore defines `channel@7` (potentiometer) and `channel@4` (microphone), and
+`zephyr,user` points the `microphone` io-channel at `<&adc0 4>`.
 
 ## Merged overlays: per-board resources
 
@@ -295,7 +304,7 @@ generated for), and access is serialized in `src/touch/qtouch/qtouch_backend.c`:
 |---|---|---|---|
 | Explorer I2C (OLED, MCP23008, VCNL4200, MCP9808) | SERCOM4 PA12/PA13 | SERCOM2 PA12/PA13 | ambient_light, joystick_oled, proximity_sensor, temperature_sensor, capacitive_touch |
 | Potentiometer | `&adc` AIN7 (PA07), REF_INTERNAL | `&adc0` AIN7, REF_INTERNAL | potentiometer_reading |
-| Microphone | `&adc` AIN6 (PA06), REF_VDD_1_2 | `&adc0` AIN6, REF_VDD_1 | microphone (branch) |
+| Microphone | `&adc` AIN6 (PA06), REF_VDD_1_2 | `&adc0` AIN4, REF_VDD_1 | microphone (branch) |
 | RGB ring (8x WS2812B) | PA28, ws2812-gpio | PB04, ws2812-gpio | rgb_ring |
 | Chip It! (main logo touch) | PA02 (PTC Y0) via ADC0 socket | PA03 (PTC Y0) via IO 36 | logo_touch |
 | Buzzer DAC (active) | SERCOM1 SPI PA16/17/19, CS PA27 (IO 26), EN PB02 (IO 12) | SERCOM1 SPI, CS PB05 (IO 26), EN PB14 (IO 12), LDAC->GND jumper | speaker |
@@ -379,3 +388,37 @@ generated for), and access is serialized in `src/touch/qtouch/qtouch_backend.c`:
   IO 12 = SPEAKER ENABLE); if the buzzer stays silent, check these two against your Explorer
   board revision and the `speaker-dac` / `speaker-enable` aliases - and confirm the speaker
   enable pin is actually being driven high (console logs it at init).
+
+## E51 fixes in this patch set (Zephyr 4.5)
+
+1. **IRQ 119 build error** (`multiple registrations at table_index 119`): Zephyr 4.5's
+   `samd5x.dtsi` gives ADC0 two named interrupts (`overrun` = 118, `resrdy` = 119) and the
+   `adc_sam0` driver registers its ISR on `resrdy` (its synchronous `adc_read()` completes
+   through it). The touch backend therefore re-points that handler per measurement window
+   with `irq_connect_dynamic()` (`CONFIG_DYNAMIC_INTERRUPTS=y` in
+   `boards/same51_cnano.conf`) instead of adding a second static `IRQ_CONNECT()`.
+2. **Frozen start screen, dead inputs**: `qtouch_measure_cycle()` used to leave ADC0
+   *disabled* after every touch window. The `adc_sam0` driver only sets `CTRLA.ENABLE` once
+   at init and never re-enables a disabled ADC, and `analog.c`'s channel cache skipped
+   re-setup for the pot - so the first potentiometer read after the first touch window
+   started a conversion on a disabled ADC and blocked the game thread forever (TOUCH is
+   polled before TWIST). The window now leaves ADC0 enabled and idle, re-arms
+   `INTENSET.RESRDY`, hands the line back to the driver, and calls the new
+   `analog_force_reconfig()` (in `src/hw/analog.c`, declared in `src/hw/hw.h`) so the next
+   pot/mic read re-runs `adc_channel_setup_dt()` - the window leaves its own
+   mux/reference/prescaler in the ADC. `qtouch_init_adc()` also clears ENABLE before its
+   SWRST (enable-protected writes are discarded while the core is running).
+3. **Microphone channel**: AIN6 (SAM D21) -> AIN4 (SAM E51), matching the updated
+   `microphone` example.
+4. **Audio sanity**: the MCP4821 SPI clock is already 1 MHz in `boards/same51_cnano.overlay`
+   (10 kHz could not carry an 8 kHz stream). The audio sequencer thread runs independently
+   of the game loop, so the start-screen freeze never explains silence by itself.
+
+### If the build works but there is still no sound
+
+Watch the boot console: `audio.c` reports problems there (`LOG_WRN`), e.g. "DAC ... not
+ready" or "SPEAKER_ENABLE configure failed". A clean boot console with no sound means the
+wiring: the IO 36 <-> DAC LDAC jumper must be REMOVED and the freed DAC LDAC position
+jumpered to **GND** (without it the MCP4821 never latches a new sample), and SPEAKER ENABLE
+is Explorer IO 12 (PB14), driven high at init. If the boot console prints
+"init done - entering game loop" but the screen never responds, re-post the console log.
