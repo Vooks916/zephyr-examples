@@ -91,7 +91,7 @@ void ui_show_start(uint32_t missing_inputs)
 {
         cfb_framebuffer_clear(display, false);
         print_centered("CHIP IT!", 0, 32);
-        print_line(missing_inputs ? "Some sensors off" : "Touch or press", 0, 32, 16);
+        print_line(missing_inputs ? "Some sensors off" : "Touch Logo", 0, 32, 16);
         print_line("to start", 0, 48, 16);
         cfb_framebuffer_finalize(display);
 }
@@ -122,7 +122,7 @@ void ui_show_game_over(uint32_t score, uint32_t best, const char *reason)
         cfb_framebuffer_clear(display, false);
         print_line("GAME", 0, 0, 24);
         print_line("OVER", 64, 0, 24);
-        snprintf(line, sizeof(line), "Score %u  Best %u", score, best);
+        snprintf(line, sizeof(line), "Score %u", score);
         print_line(line, 0, 26, 16);
         print_line(reason, 0, 42, 16);
         cfb_framebuffer_finalize(display);
